@@ -1,0 +1,304 @@
+package pl.autoah;
+
+import com.mojang.brigadier.arguments.LongArgumentType;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.LoreComponent;
+import net.minecraft.component.type.PotionContentsComponent;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.effect.StatusEffects;
+import net.minecraft.item.ArrowItem;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.item.PotionItem;
+import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
+import net.minecraft.registry.Registries;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.screen.slot.Slot;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+
+import java.util.*;
+import java.util.regex.*;
+
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.argument;
+import static net.fabricmc.fabric.api.client.command.v2.ClientCommandManager.literal;
+
+public class AutoAh implements ClientModInitializer {
+    // ===== DOPASUJ DO SWOJEGO SERWERA =====
+    static final String SEARCH_CMD = "ah";          // otwiera rynek (bez /)
+    static final String SELL_CMD = "ah sell %d";    // wystawia item z ręki
+    // np. "» Cena: 450$" (linie "Ostatnio sprzedane" i "Średnio" są pomijane)
+    static final Pattern PRICE = Pattern.compile("Cena:\\s*(\\d[\\d., \u00a0]*)\\s*([kKmM])?\\s*\\$");
+    static final Pattern CONFIRM = Pattern.compile("(?iu)confirm|potwierd|akceptuj|^\\W*tak\\b");
+    static final int PREV_SLOT = 48, NEXT_SLOT = 50; // strzałki obok bariery
+    static final int SORT_SLOT = 53;                // repeater
+    static final int OFFER_SLOTS = 45;               // 5 górnych rzędów to oferty
+    static final int DELAY = 20;                    // ticki (20 = 1 s)
+    static final int MAX_PAGES = 50;
+    long minPrice = 100;                            // nigdy nie wystawiaj taniej
+
+    enum State { IDLE, REOPEN, SORT, SCAN, SELL, VERIFY }
+    State state = State.IDLE;
+    int wait, pages, invSlot, retries, sortClicks;
+    String lastPage = "";
+    final Map<String, Long> cheapest = new HashMap<>(); // cena za 1 sztukę
+
+    @Override
+    public void onInitializeClient() {
+        ClientCommandRegistrationCallback.EVENT.register((d, r) -> d.register(literal("autoah")
+            .then(literal("start").executes(c -> { start(); return 1; }))
+            .then(literal("stop").executes(c -> { stop("Zatrzymano."); return 1; }))
+            .then(literal("min").then(argument("cena", LongArgumentType.longArg(1)).executes(c -> {
+                minPrice = LongArgumentType.getLong(c, "cena");
+                msg("Cena minimalna: " + minPrice);
+                return 1;
+            })))));
+        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+    }
+
+    void start() {
+        if (neededKeys(MinecraftClient.getInstance()).isEmpty()) {
+            stop("Nie masz potki Siły II w ekwipunku.");
+            return;
+        }
+        sortClicks = 0;
+        cheapest.clear();
+        pages = 0;
+        retries = 0;
+        lastPage = "";
+        state = State.SORT;
+        wait = 40;
+        // wysyłamy w następnym ticku, po zamknięciu czatu
+        MinecraftClient mc = MinecraftClient.getInstance();
+        mc.send(() -> mc.player.networkHandler.sendChatCommand(SEARCH_CMD));
+    }
+
+    // nowa runda: otwieramy rynek dopiero, gdy nie masz otwartego czatu ani okna
+    void reopen(MinecraftClient mc) {
+        if (mc.currentScreen != null) return;
+        cheapest.clear();
+        pages = 0;
+        retries = 0;
+        sortClicks = 0;
+        lastPage = "";
+        mc.player.networkHandler.sendChatCommand(SEARCH_CMD);
+        state = State.SORT;
+        wait = 40;
+    }
+
+    void tick(MinecraftClient mc) {
+        if (state == State.IDLE) return;
+        if (mc.player == null) { state = State.IDLE; return; }
+        if (wait-- > 0) return;
+        switch (state) {
+            case REOPEN -> reopen(mc);
+            case SORT -> sort(mc);
+            case SCAN -> scan(mc);
+            case SELL -> sell(mc);
+            case VERIFY -> verify(mc);
+            default -> {}
+        }
+    }
+
+    static Set<String> neededKeys(MinecraftClient mc) {
+        Set<String> keys = new HashSet<>();
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            if (isStrength2(st)) keys.add(key(st));
+        }
+        return keys;
+    }
+
+    // klika repeater, aż ceny na stronie będą rosnąć (od najtańszej)
+    void sort(MinecraftClient mc) {
+        if (!(mc.currentScreen instanceof HandledScreen<?> screen)) {
+            stop("Okno rynku nie jest otwarte.");
+            return;
+        }
+        ScreenHandler h = screen.getScreenHandler();
+        if (h.slots.size() < 54 || !h.getSlot(SORT_SLOT).getStack().isOf(Items.REPEATER)) {
+            stop("Nie widzę repeatera do sortowania.");
+            return;
+        }
+        List<Long> prices = new ArrayList<>();
+        for (int i = 0; i < OFFER_SLOTS; i++) {
+            long price = parsePrice(lore(h.getSlot(i).getStack()));
+            if (price > 0) prices.add(price);
+        }
+        boolean ascending = prices.size() < 2 || prices.get(0) < prices.get(prices.size() - 1);
+        for (int i = 1; i < prices.size(); i++)
+            if (prices.get(i) < prices.get(i - 1)) ascending = false;
+        if (ascending && !prices.isEmpty()) {
+            state = State.SCAN;
+            return;
+        }
+        if (++sortClicks > 8) {
+            stop("Nie udało się ustawić sortowania od najtańszej.");
+            return;
+        }
+        mc.interactionManager.clickSlot(h.syncId, SORT_SLOT, 0, SlotActionType.PICKUP, mc.player);
+        wait = DELAY * 2;
+    }
+
+    void scan(MinecraftClient mc) {
+        if (!(mc.currentScreen instanceof HandledScreen<?> screen)) {
+            stop("Okno rynku nie jest otwarte.");
+            return;
+        }
+        ScreenHandler h = screen.getScreenHandler();
+        if (h.slots.size() < 54 || !screen.getTitle().getString().contains("Rynek")) {
+            stop("To nie jest menu Rynek.");
+            return;
+        }
+        StringBuilder signature = new StringBuilder();
+        Map<String, Long> found = new HashMap<>();
+        String me = mc.player.getName().getString();
+
+        for (int i = 0; i < OFFER_SLOTS; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) continue;
+            String lore = lore(st);
+            signature.append(i).append(st.getName().getString()).append(st.getCount())
+                    .append(lore.replaceAll("(?i).*(czas|wygasa|pozosta|expire).*", ""));
+            if (!isStrength2(st) || Pattern.compile("Wystawił:\\s*" + Pattern.quote(me) + "(?!\\w)").matcher(lore).find()) continue;
+            long price = parsePrice(lore);
+            if (price > 0 && price / st.getCount() * st.getCount() - 1 >= minPrice) found.merge(key(st), price / st.getCount(), Math::min);
+        }
+
+        String page = signature.toString();
+        if (pages > 0 && page.equals(lastPage) && ++retries < 4) { // serwer jeszcze nie zmienił strony
+            wait = DELAY;
+            return;
+        }
+        boolean repeated = pages > 0 && page.equals(lastPage);
+        found.forEach((k, v) -> cheapest.merge(k, v, Math::min));
+        lastPage = page;
+        retries = 0;
+
+        if (!repeated && Collections.disjoint(cheapest.keySet(), neededKeys(mc))
+                && h.getSlot(NEXT_SLOT).getStack().getItem() instanceof ArrowItem
+                && ++pages < MAX_PAGES) {
+            mc.interactionManager.clickSlot(h.syncId, NEXT_SLOT, 0, SlotActionType.PICKUP, mc.player);
+            wait = DELAY;
+            return;
+        }
+        mc.player.closeHandledScreen();
+        if (cheapest.isEmpty()) { stop("Nie znalazłem ofert Siły II z odczytaną ceną."); return; }
+        cheapest.forEach((k, v) -> msg("Najtańsza: " + v + "$ (" + k + ")"));
+        invSlot = 0;
+        state = State.SELL;
+        wait = DELAY;
+    }
+
+    void sell(MinecraftClient mc) {
+        var inv = mc.player.getInventory();
+        for (; invSlot < 36; invSlot++) {
+            ItemStack st = inv.getStack(invSlot);
+            if (!isStrength2(st)) continue;
+            Long low = cheapest.get(key(st));
+            if (low == null) continue; // brak ofert = nie zgadujemy ceny
+            long price = low * st.getCount() - 1;
+            if (price < minPrice) { msg("Pomijam (poniżej minimum): " + st.getName().getString()); continue; }
+
+            int hotbar = invSlot;
+            if (invSlot > 8) {
+                hotbar = 8;
+                mc.interactionManager.clickSlot(mc.player.playerScreenHandler.syncId,
+                        invSlot, hotbar, SlotActionType.SWAP, mc.player);
+                invSlot = hotbar;
+            }
+            inv.selectedSlot = hotbar;
+            mc.player.networkHandler.sendPacket(new UpdateSelectedSlotC2SPacket(hotbar));
+            mc.player.networkHandler.sendChatCommand(String.format(SELL_CMD, price));
+            state = State.VERIFY;
+            wait = DELAY;
+            return;
+        }
+        stop("Nie znalazłem na rynku ceny dla Twoich potek.");
+    }
+
+    void verify(MinecraftClient mc) {
+        if (mc.currentScreen instanceof HandledScreen<?> screen) {
+            ScreenHandler h = screen.getScreenHandler();
+            // w rynku (bariera na dole) NIGDY nie klikamy ofert, żeby niczego nie kupić
+            boolean market = h.slots.size() >= 54 && h.getSlot(49).getStack().isOf(Items.BARRIER);
+            if (!market) {
+                for (Slot s : h.slots) {
+                    if (s.inventory == mc.player.getInventory() || !s.hasStack()) continue;
+                    ItemStack st = s.getStack();
+                    boolean green = st.isOf(Items.LIME_STAINED_GLASS_PANE) || st.isOf(Items.GREEN_STAINED_GLASS_PANE)
+                            || st.isOf(Items.LIME_CONCRETE) || st.isOf(Items.GREEN_CONCRETE)
+                            || st.isOf(Items.LIME_WOOL) || st.isOf(Items.GREEN_WOOL)
+                            || st.isOf(Items.LIME_DYE);
+                    if (green || CONFIRM.matcher(st.getName().getString()).find()) {
+                        mc.interactionManager.clickSlot(h.syncId, s.id, 0, SlotActionType.PICKUP, mc.player);
+                        wait = DELAY;
+                        return;
+                    }
+                }
+                stop("Nie znam przycisku potwierdzenia. Zrób screena tego okna.");
+                return;
+            }
+            mc.player.closeHandledScreen();
+        }
+        if (mc.player.getInventory().getStack(invSlot).getItem() instanceof PotionItem) {
+            stop("Nie udało się wystawić (limit ofert?).");
+            return;
+        }
+        if (neededKeys(mc).isEmpty()) {
+            stop("Gotowe, nie masz już potek Siły II.");
+            return;
+        }
+        state = State.REOPEN;
+        wait = 100; // 5 s przerwy, można wpisać /autoah stop
+    }
+
+    static boolean isStrength2(ItemStack st) {
+        if (!(st.getItem() instanceof PotionItem)) return false;
+        PotionContentsComponent c = st.get(DataComponentTypes.POTION_CONTENTS);
+        if (c == null) return false;
+        for (StatusEffectInstance e : c.getEffects())
+            if (e.getEffectType().equals(StatusEffects.STRENGTH) && e.getAmplifier() == 1) return true;
+        return false;
+    }
+
+    // zwykła, rzucana i trwała oraz różne czasy mają osobne ceny
+    static String key(ItemStack st) {
+        List<String> effects = new ArrayList<>();
+        for (StatusEffectInstance e : st.get(DataComponentTypes.POTION_CONTENTS).getEffects())
+            effects.add(e.getEffectType().getIdAsString() + " " + (e.getAmplifier() + 1)
+                    + " " + e.getDuration() / 20 + "s");
+        Collections.sort(effects);
+        return Registries.ITEM.getId(st.getItem()).getPath() + " " + effects;
+    }
+
+    static String lore(ItemStack st) {
+        LoreComponent l = st.get(DataComponentTypes.LORE);
+        if (l == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (Text t : l.lines()) b.append(t.getString()).append('\n');
+        return b.toString();
+    }
+
+    static long parsePrice(String lore) {
+        Matcher m = PRICE.matcher(lore);
+        if (!m.find()) return -1;
+        String n = m.group(1).replaceAll("[ \u00a0]", ""), suffix = m.group(2);
+        if (suffix == null && n.matches("\\d{1,3}([.,]\\d{3})+")) n = n.replaceAll("[.,]", "");
+        double mult = suffix == null ? 1 : suffix.equalsIgnoreCase("k") ? 1e3 : 1e6;
+        try { return Math.round(Double.parseDouble(n.replace(',', '.')) * mult); }
+        catch (NumberFormatException e) { return -1; }
+    }
+
+    void stop(String why) { state = State.IDLE; msg(why); }
+
+    static void msg(String s) {
+        var p = MinecraftClient.getInstance().player;
+        if (p != null) p.sendMessage(Text.literal("[AutoAH] " + s), false);
+    }
+}
