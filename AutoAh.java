@@ -47,6 +47,10 @@ public class AutoAh implements ClientModInitializer {
     static final int OFFER_SLOTS = 45;               // 5 górnych rzędów to oferty
     static final int DELAY = 20;                    // ticki (20 = 1 s)
     static final int MAX_PAGES = 50;
+    static final long DEFAULT_PRICE = 500;          // za sztukę, gdy nie ma ofert
+    static final long HIGH_MARKET_PRICE = 500;      // za sztukę, gdy oferty są za drogie
+    static final long TOO_EXPENSIVE = 1500;         // powyżej tej ceny za sztukę bierzemy HIGH_MARKET_PRICE
+    static final long BIG_UNDERCUT_FROM = 1099;     // od tej ceny do TOO_EXPENSIVE: o 100$ taniej
     long minPrice = 100;                            // nigdy nie wystawiaj taniej
 
     enum State { IDLE, CHEST_OPEN, CHEST_TAKE, HOLD, REOPEN, SORT, SCAN, SELL, VERIFY }
@@ -56,7 +60,7 @@ public class AutoAh implements ClientModInitializer {
     int listed, sold;
     long earned;
     // wiadomości serwera; ^ chroni przed fałszywkami pisanymi przez graczy
-    static final Pattern SOLD = Pattern.compile("^\\W*Rynek\\W+Sprzedałeś Mikstur");
+    static final Pattern SOLD = Pattern.compile("^\\W*Rynek\\W+Sprzedałeś .{0,30}?[Mm]ikstur");
     static final Pattern PAYOUT = Pattern.compile(
             "^\\W*Rynek\\W+(?:Rynek:\\s*)?\\+\\s*(\\d[\\d., \u00a0]*[kKmM]?)\\s*\\$\\s*za sprzedane");
     long sellPrice;
@@ -117,7 +121,7 @@ public class AutoAh implements ClientModInitializer {
 
     void start() {
         if (neededKeys(MinecraftClient.getInstance()).isEmpty()) {
-            goToChest("Nie masz potki Siły II w ekwipunku.");
+            goToChest("Nie masz potki Siły II ani Szybkości II w ekwipunku.");
             return;
         }
         sortClicks = 0;
@@ -209,14 +213,14 @@ public class AutoAh implements ClientModInitializer {
         }
         if (mc.player.getInventory().getEmptySlot() != -1) {
             for (Slot slot : h.slots) {
-                if (slot.inventory == mc.player.getInventory() || !isStrength2(slot.getStack())) continue;
+                if (slot.inventory == mc.player.getInventory() || !isWanted(slot.getStack())) continue;
                 mc.interactionManager.clickSlot(h.syncId, slot.id, 0, SlotActionType.QUICK_MOVE, mc.player);
                 wait = 5; // po jednej potce
                 return;
             }
         }
         mc.player.closeHandledScreen();
-        if (neededKeys(mc).isEmpty()) { stop("W skrzyni nie ma już potek Siły II."); return; }
+        if (neededKeys(mc).isEmpty()) { stop("W skrzyni nie ma już potek Siły II ani Szybkości II."); return; }
         state = State.REOPEN;
         wait = 20;
     }
@@ -225,7 +229,7 @@ public class AutoAh implements ClientModInitializer {
         Set<String> keys = new HashSet<>();
         for (int i = 0; i < 36; i++) {
             ItemStack st = mc.player.getInventory().getStack(i);
-            if (isStrength2(st)) keys.add(key(st));
+            if (isWanted(st)) keys.add(key(st));
         }
         return keys;
     }
@@ -246,7 +250,7 @@ public class AutoAh implements ClientModInitializer {
             long price = parsePrice(lore(h.getSlot(i).getStack()));
             if (price > 0) prices.add(price);
         }
-        boolean ascending = prices.size() < 2 || prices.get(0) < prices.get(prices.size() - 1);
+        boolean ascending = prices.size() < 2 || prices.get(0) <= prices.get(prices.size() - 1);
         for (int i = 1; i < prices.size(); i++)
             if (prices.get(i) < prices.get(i - 1)) ascending = false;
         if (ascending && !prices.isEmpty()) {
@@ -281,7 +285,7 @@ public class AutoAh implements ClientModInitializer {
             String lore = lore(st);
             signature.append(i).append(st.getName().getString()).append(st.getCount())
                     .append(lore.replaceAll("(?i).*(czas|wygasa|pozosta|expire).*", ""));
-            if (!isStrength2(st) || Pattern.compile("Wystawił:\\s*" + Pattern.quote(me) + "(?!\\w)").matcher(lore).find()) continue;
+            if (!isWanted(st) || Pattern.compile("Wystawił:\\s*" + Pattern.quote(me) + "(?!\\w)").matcher(lore).find()) continue;
             long price = parsePrice(lore);
             if (price > 0 && price / st.getCount() * st.getCount() - 1 >= minPrice) found.merge(key(st), price / st.getCount(), Math::min);
         }
@@ -296,7 +300,7 @@ public class AutoAh implements ClientModInitializer {
         lastPage = page;
         retries = 0;
 
-        if (!repeated && Collections.disjoint(cheapest.keySet(), neededKeys(mc))
+        if (!repeated && !cheapest.keySet().containsAll(neededKeys(mc))
                 && h.getSlot(NEXT_SLOT).getStack().getItem() instanceof ArrowItem
                 && ++pages < MAX_PAGES) {
             mc.interactionManager.clickSlot(h.syncId, NEXT_SLOT, 0, SlotActionType.PICKUP, mc.player);
@@ -304,7 +308,6 @@ public class AutoAh implements ClientModInitializer {
             return;
         }
         mc.player.closeHandledScreen();
-        if (cheapest.isEmpty()) { retryLater("Brak ofert Siły II."); return; }
         cheapest.forEach((k, v) -> msg("Najtańsza: " + v + "$ (" + k + ")"));
         invSlot = 0;
         state = State.SELL;
@@ -315,10 +318,13 @@ public class AutoAh implements ClientModInitializer {
         var inv = mc.player.getInventory();
         for (; invSlot < 36; invSlot++) {
             ItemStack st = inv.getStack(invSlot);
-            if (!isStrength2(st)) continue;
+            if (!isWanted(st)) continue;
             Long low = cheapest.get(key(st));
-            if (low == null) continue; // brak ofert = nie zgadujemy ceny
-            long price = low * st.getCount() - 1;
+            // brak ofert albo za drogie = stała cena
+            long price = low == null ? DEFAULT_PRICE * st.getCount()
+                    : low > TOO_EXPENSIVE ? HIGH_MARKET_PRICE * st.getCount()
+                    : low >= BIG_UNDERCUT_FROM ? (low - 100) * st.getCount()
+                    : low * st.getCount() - 1;
             if (price < minPrice) { msg("Pomijam (poniżej minimum): " + st.getName().getString()); continue; }
 
             int hotbar = invSlot;
@@ -343,7 +349,7 @@ public class AutoAh implements ClientModInitializer {
     void hold(MinecraftClient mc) {
         if (mc.currentScreen != null) return;
         ItemStack hand = mc.player.getMainHandStack();
-        if (!isStrength2(hand) || !key(hand).equals(sellKey)) {
+        if (!isWanted(hand) || !key(hand).equals(sellKey)) {
             invSlot = 0;
             state = State.SELL;
             wait = DELAY;
@@ -391,19 +397,20 @@ public class AutoAh implements ClientModInitializer {
         }
         listed++;
         if (neededKeys(mc).isEmpty()) {
-            goToChest("Nie masz już potek Siły II.");
+            goToChest("Nie masz już potek Siły II ani Szybkości II.");
             return;
         }
         state = State.REOPEN;
         wait = 100; // 5 s przerwy, można wpisać /autoah stop
     }
 
-    static boolean isStrength2(ItemStack st) {
+    static boolean isWanted(ItemStack st) {
         if (!(st.getItem() instanceof PotionItem)) return false;
         PotionContentsComponent c = st.get(DataComponentTypes.POTION_CONTENTS);
         if (c == null) return false;
         for (StatusEffectInstance e : c.getEffects())
-            if (e.getEffectType().equals(StatusEffects.STRENGTH) && e.getAmplifier() == 1) return true;
+            if ((e.getEffectType().equals(StatusEffects.STRENGTH) || e.getEffectType().equals(StatusEffects.SPEED))
+                    && e.getAmplifier() == 1) return true;
         return false;
     }
 
