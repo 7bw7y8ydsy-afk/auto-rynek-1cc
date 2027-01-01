@@ -4,6 +4,8 @@ import com.mojang.brigadier.arguments.LongArgumentType;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.component.DataComponentTypes;
@@ -50,6 +52,12 @@ public class AutoAh implements ClientModInitializer {
     State state = State.IDLE;
     int wait, pages, invSlot, retries, sortClicks, confirmClicks, chestTries;
     BlockHitResult chest; // zapamiętana skrzynia z potkami
+    int listed, sold;
+    long earned;
+    // wiadomości serwera; ^ chroni przed fałszywkami pisanymi przez graczy
+    static final Pattern SOLD = Pattern.compile("^\\W*Rynek\\W+Sprzedałeś Mikstur");
+    static final Pattern PAYOUT = Pattern.compile(
+            "^\\W*Rynek\\W+(?:Rynek:\\s*)?\\+\\s*(\\d[\\d., \u00a0]*[kKmM]?)\\s*\\$\\s*za sprzedane");
     long sellPrice;
     String sellKey = "";
     String lastPage = "";
@@ -67,6 +75,22 @@ public class AutoAh implements ClientModInitializer {
                 return 1;
             })))));
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
+            if (overlay) return;
+            String text = message.getString().replaceAll("§.", "");
+            if (SOLD.matcher(text).find()) sold++;
+            Matcher m = PAYOUT.matcher(text);
+            if (m.find()) earned += Math.max(0, parsePrice("Cena: " + m.group(1) + "$"));
+        });
+
+        HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
+            MinecraftClient mc = MinecraftClient.getInstance();
+            if (mc.options.hudHidden) return;
+            ctx.drawTextWithShadow(mc.textRenderer, "Wystawione potki: " + listed, 4, 4, 0xFFFFFFFF);
+            ctx.drawTextWithShadow(mc.textRenderer, "Sprzedane potki: " + sold, 4, 15, 0xFFFFFFFF);
+            ctx.drawTextWithShadow(mc.textRenderer, "Zarobione: " + earned + "$", 4, 26, 0xFF55FF55);
+        });
     }
 
     void start() {
@@ -343,6 +367,7 @@ public class AutoAh implements ClientModInitializer {
             retryLater("Nie udało się wystawić (limit ofert?).");
             return;
         }
+        listed++;
         if (neededKeys(mc).isEmpty()) {
             goToChest("Nie masz już potek Siły II.");
             return;
@@ -360,14 +385,15 @@ public class AutoAh implements ClientModInitializer {
         return false;
     }
 
-    // zwykła, rzucana i trwała oraz różne czasy mają osobne ceny
+    // trwałe i różne czasy działania mają osobne ceny
     static String key(ItemStack st) {
         List<String> effects = new ArrayList<>();
         for (StatusEffectInstance e : st.get(DataComponentTypes.POTION_CONTENTS).getEffects())
             effects.add(e.getEffectType().getIdAsString() + " " + (e.getAmplifier() + 1)
                     + " " + e.getDuration() / 20 + "s");
         Collections.sort(effects);
-        return Registries.ITEM.getId(st.getItem()).getPath() + " " + effects;
+        // zwykłe i rzucane mają wspólną cenę (liczy się najtańsza oferta)
+        return Registries.ITEM.getId(st.getItem()).getPath().replace("splash_potion", "potion") + " " + effects;
     }
 
     static String lore(ItemStack st) {
