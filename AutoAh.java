@@ -42,9 +42,11 @@ public class AutoAh implements ClientModInitializer {
     static final int MAX_PAGES = 50;
     long minPrice = 100;                            // nigdy nie wystawiaj taniej
 
-    enum State { IDLE, REOPEN, SORT, SCAN, SELL, VERIFY }
+    enum State { IDLE, HOLD, REOPEN, SORT, SCAN, SELL, VERIFY }
     State state = State.IDLE;
-    int wait, pages, invSlot, retries, sortClicks;
+    int wait, pages, invSlot, retries, sortClicks, confirmClicks;
+    long sellPrice;
+    String sellKey = "";
     String lastPage = "";
     final Map<String, Long> cheapest = new HashMap<>(); // cena za 1 sztukę
 
@@ -96,6 +98,7 @@ public class AutoAh implements ClientModInitializer {
         if (mc.player == null) { state = State.IDLE; return; }
         if (wait-- > 0) return;
         switch (state) {
+            case HOLD -> hold(mc);
             case REOPEN -> reopen(mc);
             case SORT -> sort(mc);
             case SCAN -> scan(mc);
@@ -188,7 +191,7 @@ public class AutoAh implements ClientModInitializer {
             return;
         }
         mc.player.closeHandledScreen();
-        if (cheapest.isEmpty()) { stop("Nie znalazłem ofert Siły II z odczytaną ceną."); return; }
+        if (cheapest.isEmpty()) { retryLater("Brak ofert Siły II."); return; }
         cheapest.forEach((k, v) -> msg("Najtańsza: " + v + "$ (" + k + ")"));
         invSlot = 0;
         state = State.SELL;
@@ -214,12 +217,36 @@ public class AutoAh implements ClientModInitializer {
             }
             inv.selectedSlot = hotbar;
             mc.player.networkHandler.sendPacket(new UpdateSelectedSlotC2SPacket(hotbar));
-            mc.player.networkHandler.sendChatCommand(String.format(SELL_CMD, price));
-            state = State.VERIFY;
+            sellPrice = price;
+            sellKey = key(st);
+            state = State.HOLD;
+            wait = 15;
+            return;
+        }
+        retryLater("Brak ceny dla Twoich potek.");
+    }
+
+    // komende wysylamy dopiero, gdy potka na pewno jest w rece
+    void hold(MinecraftClient mc) {
+        if (mc.currentScreen != null) return;
+        ItemStack hand = mc.player.getMainHandStack();
+        if (!isStrength2(hand) || !key(hand).equals(sellKey)) {
+            invSlot = 0;
+            state = State.SELL;
             wait = DELAY;
             return;
         }
-        stop("Nie znalazłem na rynku ceny dla Twoich potek.");
+        mc.player.networkHandler.sendChatCommand(String.format(SELL_CMD, sellPrice));
+        confirmClicks = 0;
+        state = State.VERIFY;
+        wait = 30;
+    }
+
+    // np. limit ofert albo lag: nie konczymy, tylko probujemy pozniej
+    void retryLater(String why) {
+        msg(why + " Próbuję ponownie za 15 s.");
+        state = State.REOPEN;
+        wait = 300;
     }
 
     void verify(MinecraftClient mc) {
@@ -235,19 +262,18 @@ public class AutoAh implements ClientModInitializer {
                             || st.isOf(Items.LIME_CONCRETE) || st.isOf(Items.GREEN_CONCRETE)
                             || st.isOf(Items.LIME_WOOL) || st.isOf(Items.GREEN_WOOL)
                             || st.isOf(Items.LIME_DYE);
-                    if (green || CONFIRM.matcher(st.getName().getString()).find()) {
+                    if (confirmClicks < 3 && (green || CONFIRM.matcher(st.getName().getString()).find())) {
+                        confirmClicks++;
                         mc.interactionManager.clickSlot(h.syncId, s.id, 0, SlotActionType.PICKUP, mc.player);
                         wait = DELAY;
                         return;
                     }
                 }
-                stop("Nie znam przycisku potwierdzenia. Zrób screena tego okna.");
-                return;
             }
             mc.player.closeHandledScreen();
         }
         if (mc.player.getInventory().getStack(invSlot).getItem() instanceof PotionItem) {
-            stop("Nie udało się wystawić (limit ofert?).");
+            retryLater("Nie udało się wystawić (limit ofert?).");
             return;
         }
         if (neededKeys(mc).isEmpty()) {
