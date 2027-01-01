@@ -7,6 +7,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.LoreComponent;
@@ -87,10 +88,31 @@ public class AutoAh implements ClientModInitializer {
         HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
             MinecraftClient mc = MinecraftClient.getInstance();
             if (mc.options.hudHidden) return;
-            ctx.drawTextWithShadow(mc.textRenderer, "Wystawione potki: " + listed, 4, 4, 0xFFFFFFFF);
-            ctx.drawTextWithShadow(mc.textRenderer, "Sprzedane potki: " + sold, 4, 15, 0xFFFFFFFF);
-            ctx.drawTextWithShadow(mc.textRenderer, "Zarobione: " + earned + "$", 4, 26, 0xFF55FF55);
+            int x = 6, y = 6, w = 150, h = 58;
+            ctx.fill(x, y, x + w, y + h, 0xC0101018);       // tło
+            ctx.fill(x, y, x + w, y + 2, 0xFFFFAA00);       // złoty pasek
+            ctx.fill(x + 6, y + 18, x + w - 6, y + 19, 0x40FFFFFF);
+            String status = switch (state) {
+                case IDLE -> "Wyłączony";
+                case REOPEN -> "Czeka";
+                case SORT, SCAN -> "Skanuje";
+                case CHEST_OPEN, CHEST_TAKE -> "Skrzynia";
+                default -> "Wystawia";
+            };
+            int color = state == State.IDLE ? 0xFFFF5555 : state == State.REOPEN ? 0xFFFFFF55 : 0xFF55FF55;
+            ctx.drawTextWithShadow(mc.textRenderer, "AutoAH", x + 6, y + 7, 0xFFFFAA00);
+            ctx.drawTextWithShadow(mc.textRenderer, status,
+                    x + w - 6 - mc.textRenderer.getWidth(status), y + 7, color);
+            row(ctx, mc, y + 23, "Wystawione", String.valueOf(listed), 0xFFFFFFFF);
+            row(ctx, mc, y + 34, "Sprzedane", String.valueOf(sold), 0xFF55FFFF);
+            String money = String.format(Locale.US, "%,d", earned).replace(',', ' ') + "$";
+            row(ctx, mc, y + 45, "Zarobione", money, 0xFF55FF55);
         });
+    }
+
+    static void row(DrawContext ctx, MinecraftClient mc, int y, String label, String value, int color) {
+        ctx.drawTextWithShadow(mc.textRenderer, label, 12, y, 0xFFAAAAAA);
+        ctx.drawTextWithShadow(mc.textRenderer, value, 150 - mc.textRenderer.getWidth(value), y, color);
     }
 
     void start() {
