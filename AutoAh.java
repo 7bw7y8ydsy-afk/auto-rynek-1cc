@@ -11,6 +11,10 @@ import net.minecraft.component.type.LoreComponent;
 import net.minecraft.component.type.PotionContentsComponent;
 import net.minecraft.entity.effect.StatusEffectInstance;
 import net.minecraft.entity.effect.StatusEffects;
+import net.minecraft.inventory.Inventory;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
 import net.minecraft.item.ArrowItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
@@ -42,9 +46,10 @@ public class AutoAh implements ClientModInitializer {
     static final int MAX_PAGES = 50;
     long minPrice = 100;                            // nigdy nie wystawiaj taniej
 
-    enum State { IDLE, HOLD, REOPEN, SORT, SCAN, SELL, VERIFY }
+    enum State { IDLE, CHEST_OPEN, CHEST_TAKE, HOLD, REOPEN, SORT, SCAN, SELL, VERIFY }
     State state = State.IDLE;
-    int wait, pages, invSlot, retries, sortClicks, confirmClicks;
+    int wait, pages, invSlot, retries, sortClicks, confirmClicks, chestTries;
+    BlockHitResult chest; // zapamiętana skrzynia z potkami
     long sellPrice;
     String sellKey = "";
     String lastPage = "";
@@ -53,6 +58,7 @@ public class AutoAh implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         ClientCommandRegistrationCallback.EVENT.register((d, r) -> d.register(literal("autoah")
+            .then(literal("skrzynia").executes(c -> { setChest(); return 1; }))
             .then(literal("start").executes(c -> { start(); return 1; }))
             .then(literal("stop").executes(c -> { stop("Zatrzymano."); return 1; }))
             .then(literal("min").then(argument("cena", LongArgumentType.longArg(1)).executes(c -> {
@@ -65,7 +71,7 @@ public class AutoAh implements ClientModInitializer {
 
     void start() {
         if (neededKeys(MinecraftClient.getInstance()).isEmpty()) {
-            stop("Nie masz potki Siły II w ekwipunku.");
+            goToChest("Nie masz potki Siły II w ekwipunku.");
             return;
         }
         sortClicks = 0;
@@ -98,6 +104,8 @@ public class AutoAh implements ClientModInitializer {
         if (mc.player == null) { state = State.IDLE; return; }
         if (wait-- > 0) return;
         switch (state) {
+            case CHEST_OPEN -> chestOpen(mc);
+            case CHEST_TAKE -> chestTake(mc);
             case HOLD -> hold(mc);
             case REOPEN -> reopen(mc);
             case SORT -> sort(mc);
@@ -106,6 +114,65 @@ public class AutoAh implements ClientModInitializer {
             case VERIFY -> verify(mc);
             default -> {}
         }
+    }
+
+    void setChest() {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK
+                && mc.world.getBlockEntity(hit.getBlockPos()) instanceof Inventory) {
+            chest = hit;
+            msg("Zapamiętałem skrzynię: " + hit.getBlockPos().toShortString());
+        } else {
+            msg("Popatrz na skrzynię z potkami i wpisz komendę jeszcze raz.");
+        }
+    }
+
+    void goToChest(String why) {
+        if (chest == null) { stop(why + " Ustaw skrzynię: /autoah skrzynia"); return; }
+        msg(why + " Biorę ze skrzyni.");
+        chestTries = 0;
+        state = State.CHEST_OPEN;
+        wait = 20;
+    }
+
+    void chestOpen(MinecraftClient mc) {
+        if (mc.currentScreen != null) return;
+        if (!(mc.world.getBlockEntity(chest.getBlockPos()) instanceof Inventory)
+                || mc.player.getEyePos().distanceTo(chest.getBlockPos().toCenterPos()) > 4.5) {
+            stop("Stoisz za daleko od skrzyni albo jej nie ma.");
+            return;
+        }
+        mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, chest);
+        state = State.CHEST_TAKE;
+        wait = 20;
+    }
+
+    void chestTake(MinecraftClient mc) {
+        if (!(mc.currentScreen instanceof HandledScreen<?> screen)) {
+            if (++chestTries > 3) { stop("Nie mogę otworzyć skrzyni."); return; }
+            state = State.CHEST_OPEN;
+            wait = 20;
+            return;
+        }
+        ScreenHandler h = screen.getScreenHandler();
+        // to nie może być rynek, bo kliknięcie kupiłoby ofertę
+        if (h.slots.size() >= 54 && h.getSlot(49).getStack().isOf(Items.BARRIER)) {
+            mc.player.closeHandledScreen();
+            stop("To nie jest skrzynia.");
+            return;
+        }
+        if (mc.player.getInventory().getEmptySlot() != -1) {
+            for (Slot slot : h.slots) {
+                if (slot.inventory == mc.player.getInventory() || !isStrength2(slot.getStack())) continue;
+                mc.interactionManager.clickSlot(h.syncId, slot.id, 0, SlotActionType.QUICK_MOVE, mc.player);
+                wait = 5; // po jednej potce
+                return;
+            }
+        }
+        mc.player.closeHandledScreen();
+        if (neededKeys(mc).isEmpty()) { stop("W skrzyni nie ma już potek Siły II."); return; }
+        state = State.REOPEN;
+        wait = 20;
     }
 
     static Set<String> neededKeys(MinecraftClient mc) {
@@ -277,7 +344,7 @@ public class AutoAh implements ClientModInitializer {
             return;
         }
         if (neededKeys(mc).isEmpty()) {
-            stop("Gotowe, nie masz już potek Siły II.");
+            goToChest("Nie masz już potek Siły II.");
             return;
         }
         state = State.REOPEN;
